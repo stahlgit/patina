@@ -5,6 +5,7 @@ mod error;
 mod folder;
 mod folder_tree;
 mod payload;
+pub(crate) mod time;
 
 pub use entry::Entry;
 pub use error::TreeError;

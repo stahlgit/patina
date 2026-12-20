@@ -3,6 +3,6 @@
 pub enum TreeError {
     #[error("folder not found")]
     NotFound,
-    #[error("move would create a cycle")]
+    #[error("folders would form a cycle")]
     Cycle,
 }
