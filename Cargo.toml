@@ -1,0 +1,7 @@
+[workspace]
+members = ["clip_core", "clip_platform", "clip_gui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
