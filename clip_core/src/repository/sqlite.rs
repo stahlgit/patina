@@ -1,0 +1,328 @@
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, Row, named_params};
+use uuid::Uuid;
+
+use super::{Repository, RepositoryError};
+use crate::domain::{Entry, Folder, Payload};
+
+const SCHEMA: &str = include_str!("schema.sql");
+const SCHEMA_VERSION: i64 = 1;
+
+/// [`Repository`] stored in a SQLite database.
+pub struct SqliteRepository {
+    conn: Connection,
+}
+
+impl SqliteRepository {
+    /// Opens the database file at `path`, creating it when it does not exist.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    /// Opens an empty database that disappears when dropped.
+    pub fn open_in_memory() -> Result<Self, RepositoryError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self, RepositoryError> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrate(&mut conn)?;
+        Ok(Self { conn })
+    }
+}
+
+impl Repository for SqliteRepository {
+    fn load_folders(&self) -> Result<Vec<Folder>, RepositoryError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, parent_id, name, position, updated_at, deleted FROM folders")?;
+        let folders = statement
+            .query_map([], folder_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(folders)
+    }
+
+    fn save_folder(&mut self, folder: &Folder) -> Result<(), RepositoryError> {
+        upsert_folder(&self.conn, folder)
+    }
+
+    fn delete_folders(&mut self, tombstones: &[Folder]) -> Result<(), RepositoryError> {
+        // Dropping the transaction without commit rolls it back.
+        let tx = self.conn.transaction()?;
+        for folder in tombstones {
+            upsert_folder(&tx, folder)?;
+            tx.execute(
+                "UPDATE entries SET deleted = 1, updated_at = :updated_at
+                 WHERE folder_id = :folder_id AND deleted = 0",
+                named_params! {
+                    ":folder_id": folder.id,
+                    ":updated_at": folder.updated_at.timestamp_millis(),
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn entries_in(&self, folder_id: Option<Uuid>) -> Result<Vec<Entry>, RepositoryError> {
+        // `IS` matches NULL as well, `=` never does.
+        let mut statement = self.conn.prepare(
+            "SELECT id, folder_id, label, text, updated_at, deleted FROM entries
+             WHERE folder_id IS :folder_id AND deleted = 0
+             ORDER BY rowid",
+        )?;
+        let entries = statement
+            .query_map(named_params! { ":folder_id": folder_id }, entry_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
+
+    fn save_entry(&mut self, entry: &Entry) -> Result<(), RepositoryError> {
+        let Payload::Text(text) = &entry.payload;
+        self.conn.execute(
+            "INSERT INTO entries (id, folder_id, label, text, updated_at, deleted)
+             VALUES (:id, :folder_id, :label, :text, :updated_at, :deleted)
+             ON CONFLICT(id) DO UPDATE SET
+                 folder_id = excluded.folder_id,
+                 label = excluded.label,
+                 text = excluded.text,
+                 updated_at = excluded.updated_at,
+                 deleted = excluded.deleted",
+            named_params! {
+                ":id": entry.id,
+                ":folder_id": entry.folder_id,
+                ":label": entry.label,
+                ":text": text,
+                ":updated_at": entry.updated_at.timestamp_millis(),
+                ":deleted": entry.deleted,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// Creates the schema in a new database and rejects unknown schema versions.
+fn migrate(conn: &mut Connection) -> Result<(), RepositoryError> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match version {
+        0 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+            Ok(())
+        }
+        SCHEMA_VERSION => Ok(()),
+        other => Err(RepositoryError::UnsupportedSchema(other)),
+    }
+}
+
+/// Takes a plain connection, so that it also works inside a transaction.
+fn upsert_folder(conn: &Connection, folder: &Folder) -> Result<(), RepositoryError> {
+    conn.execute(
+        "INSERT INTO folders (id, parent_id, name, position, updated_at, deleted)
+         VALUES (:id, :parent_id, :name, :position, :updated_at, :deleted)
+         ON CONFLICT(id) DO UPDATE SET
+             parent_id = excluded.parent_id,
+             name = excluded.name,
+             position = excluded.position,
+             updated_at = excluded.updated_at,
+             deleted = excluded.deleted",
+        named_params! {
+            ":id": folder.id,
+            ":parent_id": folder.parent_id,
+            ":name": folder.name,
+            ":position": folder.position,
+            ":updated_at": folder.updated_at.timestamp_millis(),
+            ":deleted": folder.deleted,
+        },
+    )?;
+    Ok(())
+}
+
+fn folder_from_row(row: &Row) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        id: row.get("id")?,
+        parent_id: row.get("parent_id")?,
+        name: row.get("name")?,
+        position: row.get("position")?,
+        updated_at: updated_at(row)?,
+        deleted: row.get("deleted")?,
+    })
+}
+
+fn entry_from_row(row: &Row) -> rusqlite::Result<Entry> {
+    Ok(Entry {
+        id: row.get("id")?,
+        label: row.get("label")?,
+        folder_id: row.get("folder_id")?,
+        payload: Payload::Text(row.get("text")?),
+        updated_at: updated_at(row)?,
+        deleted: row.get("deleted")?,
+    })
+}
+
+/// Reads column `updated_at`, stored as Unix milliseconds.
+fn updated_at(row: &Row) -> rusqlite::Result<DateTime<Utc>> {
+    let column = row.as_ref().column_index("updated_at")?;
+    let millis = row.get(column)?;
+    DateTime::from_timestamp_millis(millis)
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{FolderTree, time::now};
+
+    fn repository() -> SqliteRepository {
+        SqliteRepository::open_in_memory().unwrap()
+    }
+
+    fn folder(parent_id: Option<Uuid>, name: &str) -> Folder {
+        Folder {
+            id: Uuid::new_v4(),
+            parent_id,
+            name: name.to_owned(),
+            position: 0,
+            updated_at: now(),
+            deleted: false,
+        }
+    }
+
+    fn entry(folder_id: Option<Uuid>, text: &str) -> Entry {
+        Entry {
+            id: Uuid::new_v4(),
+            label: None,
+            folder_id,
+            payload: Payload::Text(text.to_owned()),
+            updated_at: now(),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn saved_folder_is_loaded_unchanged() {
+        let mut repository = repository();
+        let root = folder(None, "root");
+        let child = folder(Some(root.id), "child");
+        repository.save_folder(&root).unwrap();
+        repository.save_folder(&child).unwrap();
+
+        let loaded = repository.load_folders().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&root));
+        assert!(loaded.contains(&child));
+    }
+
+    #[test]
+    fn saving_folder_again_overwrites_it() {
+        let mut repository = repository();
+        let mut a = folder(None, "a");
+        repository.save_folder(&a).unwrap();
+        a.name = "renamed".to_owned();
+        a.position = 3;
+        repository.save_folder(&a).unwrap();
+        assert_eq!(repository.load_folders().unwrap(), vec![a]);
+    }
+
+    #[test]
+    fn entries_are_returned_by_folder_in_creation_order() {
+        let mut repository = repository();
+        let a = folder(None, "a");
+        repository.save_folder(&a).unwrap();
+        let in_root = entry(None, "root");
+        let mut first = entry(Some(a.id), "first");
+        let second = entry(Some(a.id), "second");
+        for entry in [&in_root, &first, &second] {
+            repository.save_entry(entry).unwrap();
+        }
+        first.label = Some("label".to_owned());
+        repository.save_entry(&first).unwrap();
+
+        assert_eq!(repository.entries_in(None).unwrap(), vec![in_root]);
+        assert_eq!(
+            repository.entries_in(Some(a.id)).unwrap(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn deleted_entry_is_not_returned() {
+        let mut repository = repository();
+        let mut a = entry(None, "a");
+        repository.save_entry(&a).unwrap();
+        a.deleted = true;
+        repository.save_entry(&a).unwrap();
+        assert_eq!(repository.entries_in(None).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn delete_folders_also_deletes_their_entries_only() {
+        let mut repository = repository();
+        let mut a = folder(None, "a");
+        let b = folder(None, "b");
+        repository.save_folder(&a).unwrap();
+        repository.save_folder(&b).unwrap();
+        let kept = entry(Some(b.id), "kept");
+        repository.save_entry(&entry(Some(a.id), "gone")).unwrap();
+        repository.save_entry(&kept).unwrap();
+
+        a.deleted = true;
+        repository.delete_folders(std::slice::from_ref(&a)).unwrap();
+
+        assert!(repository.load_folders().unwrap().contains(&a));
+        assert_eq!(repository.entries_in(Some(a.id)).unwrap(), vec![]);
+        assert_eq!(repository.entries_in(Some(b.id)).unwrap(), vec![kept]);
+    }
+
+    #[test]
+    fn failed_delete_changes_nothing() {
+        let mut repository = repository();
+        let a = folder(None, "a");
+        repository.save_folder(&a).unwrap();
+        let held = entry(Some(a.id), "held");
+        repository.save_entry(&held).unwrap();
+
+        let mut deleted = a.clone();
+        deleted.deleted = true;
+        let orphan = folder(Some(Uuid::new_v4()), "orphan");
+        assert!(repository.delete_folders(&[deleted, orphan]).is_err());
+
+        assert_eq!(repository.load_folders().unwrap(), vec![a.clone()]);
+        assert_eq!(repository.entries_in(Some(a.id)).unwrap(), vec![held]);
+    }
+
+    #[test]
+    fn unknown_schema_version_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+        assert!(matches!(
+            SqliteRepository::from_connection(conn),
+            Err(RepositoryError::UnsupportedSchema(99))
+        ));
+    }
+
+    #[test]
+    fn tree_survives_reopening_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+
+        let mut tree = FolderTree::default();
+        let job = tree.create(None, "job").unwrap();
+        let client = tree.create(Some(job), "client 1").unwrap();
+        let mut repository = SqliteRepository::open(&path).unwrap();
+        for id in [job, client] {
+            repository.save_folder(tree.get(id).unwrap()).unwrap();
+        }
+        drop(repository);
+
+        let repository = SqliteRepository::open(&path).unwrap();
+        let loaded = FolderTree::from_folders(repository.load_folders().unwrap()).unwrap();
+        assert_eq!(loaded.get(job), tree.get(job));
+        assert_eq!(loaded.get(client), tree.get(client));
+        assert_eq!(loaded.children(Some(job)).count(), 1);
+    }
+}
