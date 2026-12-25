@@ -1,6 +1,7 @@
 /target
 
-
+# === ARCH JUNK ===
+plan.md
 
 # === IDE SPECIFIC ===
 .vscode

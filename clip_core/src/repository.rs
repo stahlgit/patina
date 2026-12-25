@@ -5,7 +5,7 @@ mod sqlite;
 
 use uuid::Uuid;
 
-pub use error::RepositoryError;
+pub use error::{RepositoryError, StorageError};
 pub use sqlite::SqliteRepository;
 
 /// Persistent storage of folders and entries.

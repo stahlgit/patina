@@ -1,32 +1,59 @@
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, named_params};
 use uuid::Uuid;
 
-use super::{Repository, RepositoryError};
-use crate::domain::{Entry, Folder, Payload};
+use super::{Repository, RepositoryError, StorageError};
+use crate::domain::{Entry, Folder, MasterPassword, Payload};
 
 const SCHEMA: &str = include_str!("schema.sql");
 const SCHEMA_VERSION: i64 = 1;
 
-/// [`Repository`] stored in a SQLite database.
+/// [`Repository`] stored in a SQLite database encrypted by SQLCipher.
 pub struct SqliteRepository {
     conn: Connection,
 }
 
 impl SqliteRepository {
-    /// Opens the database file at `path`, creating it when it does not exist.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
-        Self::from_connection(Connection::open(path)?)
+    /// Creates a new database file at `path`, encrypted with `password`.
+    ///
+    /// Fails when the file already exists.
+    pub fn create(path: impl AsRef<Path>, password: &MasterPassword) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        File::create_new(path).map_err(|source| StorageError::CreateFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::open(path, password)
     }
 
-    /// Opens an empty database that disappears when dropped.
-    pub fn open_in_memory() -> Result<Self, RepositoryError> {
+    /// Unlocks the existing database file at `path`.
+    ///
+    /// Drop the repository to lock it again.
+    pub fn open(path: impl AsRef<Path>, password: &MasterPassword) -> Result<Self, StorageError> {
+        // Without the CREATE flag, so that a missing file is an error.
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        unlock(&conn, password)?;
+        Self::from_connection(conn)
+    }
+
+    /// Encrypts the whole database again with `new_password`.
+    pub fn change_password(
+        &mut self,
+        new_password: &MasterPassword,
+    ) -> Result<(), RepositoryError> {
+        self.conn
+            .pragma_update(None, "rekey", new_password.expose())?;
+        Ok(())
+    }
+
+    /// Opens an empty unencrypted database that disappears when dropped.
+    pub fn open_in_memory() -> Result<Self, StorageError> {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self, RepositoryError> {
+    fn from_connection(mut conn: Connection) -> Result<Self, StorageError> {
         conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
         Ok(Self { conn })
@@ -103,8 +130,19 @@ impl Repository for SqliteRepository {
     }
 }
 
+/// Sets the encryption key and verifies it, must run before any other statement.
+fn unlock(conn: &Connection, password: &MasterPassword) -> Result<(), StorageError> {
+    conn.pragma_update(None, "key", password.expose())?;
+    // Setting a wrong key succeeds, only the first read fails.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|error| match error.sqlite_error_code() {
+            Some(ErrorCode::NotADatabase) => StorageError::WrongPassword(error),
+            _ => error.into(),
+        })
+}
+
 /// Creates the schema in a new database and rejects unknown schema versions.
-fn migrate(conn: &mut Connection) -> Result<(), RepositoryError> {
+fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match version {
         0 => {
@@ -115,7 +153,10 @@ fn migrate(conn: &mut Connection) -> Result<(), RepositoryError> {
             Ok(())
         }
         SCHEMA_VERSION => Ok(()),
-        other => Err(RepositoryError::UnsupportedSchema(other)),
+        other => Err(StorageError::UnsupportedSchema {
+            found: other,
+            expected: SCHEMA_VERSION,
+        }),
     }
 }
 
@@ -179,6 +220,10 @@ mod tests {
 
     fn repository() -> SqliteRepository {
         SqliteRepository::open_in_memory().unwrap()
+    }
+
+    fn password(value: &str) -> MasterPassword {
+        MasterPassword::new(value.into()).unwrap()
     }
 
     fn folder(parent_id: Option<Uuid>, name: &str) -> Folder {
@@ -301,7 +346,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 99).unwrap();
         assert!(matches!(
             SqliteRepository::from_connection(conn),
-            Err(RepositoryError::UnsupportedSchema(99))
+            Err(StorageError::UnsupportedSchema { found: 99, .. })
         ));
     }
 
@@ -313,16 +358,84 @@ mod tests {
         let mut tree = FolderTree::default();
         let job = tree.create(None, "job").unwrap();
         let client = tree.create(Some(job), "client 1").unwrap();
-        let mut repository = SqliteRepository::open(&path).unwrap();
+        let mut repository = SqliteRepository::create(&path, &password("secret")).unwrap();
         for id in [job, client] {
             repository.save_folder(tree.get(id).unwrap()).unwrap();
         }
         drop(repository);
 
-        let repository = SqliteRepository::open(&path).unwrap();
+        let repository = SqliteRepository::open(&path, &password("secret")).unwrap();
         let loaded = FolderTree::from_folders(repository.load_folders().unwrap()).unwrap();
         assert_eq!(loaded.get(job), tree.get(job));
         assert_eq!(loaded.get(client), tree.get(client));
         assert_eq!(loaded.children(Some(job)).count(), 1);
+    }
+
+    #[test]
+    fn file_contains_no_readable_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut repository = SqliteRepository::create(&path, &password("secret")).unwrap();
+        repository
+            .save_folder(&folder(None, "visible-name"))
+            .unwrap();
+        repository.save_entry(&entry(None, "visible-text")).unwrap();
+        drop(repository);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        for text in ["SQLite format 3", "visible-name", "visible-text", "secret"] {
+            let found = bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes());
+            assert!(!found, "{text} is readable");
+        }
+    }
+
+    #[test]
+    fn wrong_password_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        drop(SqliteRepository::create(&path, &password("secret")).unwrap());
+        assert!(matches!(
+            SqliteRepository::open(&path, &password("wrong")),
+            Err(StorageError::WrongPassword(_))
+        ));
+        assert!(SqliteRepository::open(&path, &password("secret")).is_ok());
+    }
+
+    #[test]
+    fn changed_password_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        // Quote verifies that the password is escaped in the PRAGMA.
+        let (old, new) = (password("old"), password("it's new"));
+        let a = folder(None, "a");
+        let mut repository = SqliteRepository::create(&path, &old).unwrap();
+        repository.save_folder(&a).unwrap();
+        repository.change_password(&new).unwrap();
+        drop(repository);
+
+        assert!(matches!(
+            SqliteRepository::open(&path, &old),
+            Err(StorageError::WrongPassword(_))
+        ));
+        let repository = SqliteRepository::open(&path, &new).unwrap();
+        assert_eq!(repository.load_folders().unwrap(), vec![a]);
+    }
+
+    #[test]
+    fn create_keeps_existing_file_and_open_needs_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let secret = password("secret");
+        assert!(SqliteRepository::open(&path, &secret).is_err());
+        assert!(!path.exists());
+        drop(SqliteRepository::create(&path, &secret).unwrap());
+        assert!(matches!(
+            SqliteRepository::create(&path, &secret),
+            Err(StorageError::CreateFile { .. })
+        ));
+        assert!(SqliteRepository::open(&path, &secret).is_ok());
     }
 }
