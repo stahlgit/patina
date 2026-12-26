@@ -1,5 +1,5 @@
 [workspace]
-members = ["clip_core", "clip_platform", "clip_gui"]
+members = ["clip_core", "clip_platform", "clip_platform/clip_cli", "clip_platform/clip_gui"]
 resolver = "2"
 
 [workspace.package]

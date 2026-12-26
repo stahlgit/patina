@@ -32,10 +32,16 @@ impl SqliteRepository {
     ///
     /// Drop the repository to lock it again.
     pub fn open(path: impl AsRef<Path>, password: &MasterPassword) -> Result<Self, StorageError> {
+        let path = path.as_ref();
         // Without the CREATE flag, so that a missing file is an error.
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        unlock(&conn, password)?;
-        Self::from_connection(conn)
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(
+            |source| StorageError::Open {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+        unlock(&conn, path, password)?;
+        Self::from_connection(conn, path)
     }
 
     /// Encrypts the whole database again with `new_password`.
@@ -44,42 +50,56 @@ impl SqliteRepository {
         new_password: &MasterPassword,
     ) -> Result<(), RepositoryError> {
         self.conn
-            .pragma_update(None, "rekey", new_password.expose())?;
-        Ok(())
+            .pragma_update(None, "rekey", new_password.expose())
+            .map_err(RepositoryError::ChangePassword)
     }
 
     /// Opens an empty unencrypted database that disappears when dropped.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::from_connection(Connection::open_in_memory()?)
+        let path = Path::new(":memory:");
+        let conn = Connection::open_in_memory().map_err(|source| StorageError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_connection(conn, path)
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self, StorageError> {
-        conn.pragma_update(None, "foreign_keys", true)?;
-        migrate(&mut conn)?;
+    /// Prepares an unlocked connection, `path` only describes it in errors.
+    fn from_connection(mut conn: Connection, path: &Path) -> Result<Self, StorageError> {
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(|source| StorageError::EnableForeignKeys {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        migrate(&mut conn, path)?;
         Ok(Self { conn })
     }
 }
 
 impl Repository for SqliteRepository {
     fn load_folders(&self) -> Result<Vec<Folder>, RepositoryError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, parent_id, name, position, updated_at, deleted FROM folders")?;
-        let folders = statement
-            .query_map([], folder_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(folders)
+        select_folders(&self.conn).map_err(RepositoryError::LoadFolders)
     }
 
     fn save_folder(&mut self, folder: &Folder) -> Result<(), RepositoryError> {
-        upsert_folder(&self.conn, folder)
+        upsert_folder(&self.conn, folder).map_err(|source| RepositoryError::SaveFolder {
+            id: folder.id,
+            source,
+        })
     }
 
     fn delete_folders(&mut self, tombstones: &[Folder]) -> Result<(), RepositoryError> {
+        let count = tombstones.len();
         // Dropping the transaction without commit rolls it back.
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|source| RepositoryError::BeginDeleteFolders { count, source })?;
         for folder in tombstones {
-            upsert_folder(&tx, folder)?;
+            upsert_folder(&tx, folder).map_err(|source| RepositoryError::DeleteFolder {
+                id: folder.id,
+                source,
+            })?;
             tx.execute(
                 "UPDATE entries SET deleted = 1, updated_at = :updated_at
                  WHERE folder_id = :folder_id AND deleted = 0",
@@ -87,29 +107,26 @@ impl Repository for SqliteRepository {
                     ":folder_id": folder.id,
                     ":updated_at": folder.updated_at.timestamp_millis(),
                 },
-            )?;
+            )
+            .map_err(|source| RepositoryError::DeleteFolderEntries {
+                folder_id: folder.id,
+                source,
+            })?;
         }
-        tx.commit()?;
-        Ok(())
+        tx.commit()
+            .map_err(|source| RepositoryError::CommitDeleteFolders { count, source })
     }
 
     fn entries_in(&self, folder_id: Option<Uuid>) -> Result<Vec<Entry>, RepositoryError> {
-        // `IS` matches NULL as well, `=` never does.
-        let mut statement = self.conn.prepare(
-            "SELECT id, folder_id, label, text, updated_at, deleted FROM entries
-             WHERE folder_id IS :folder_id AND deleted = 0
-             ORDER BY rowid",
-        )?;
-        let entries = statement
-            .query_map(named_params! { ":folder_id": folder_id }, entry_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(entries)
+        select_entries(&self.conn, folder_id)
+            .map_err(|source| RepositoryError::LoadEntries { folder_id, source })
     }
 
     fn save_entry(&mut self, entry: &Entry) -> Result<(), RepositoryError> {
         let Payload::Text(text) = &entry.payload;
-        self.conn.execute(
-            "INSERT INTO entries (id, folder_id, label, text, updated_at, deleted)
+        self.conn
+            .execute(
+                "INSERT INTO entries (id, folder_id, label, text, updated_at, deleted)
              VALUES (:id, :folder_id, :label, :text, :updated_at, :deleted)
              ON CONFLICT(id) DO UPDATE SET
                  folder_id = excluded.folder_id,
@@ -117,51 +134,91 @@ impl Repository for SqliteRepository {
                  text = excluded.text,
                  updated_at = excluded.updated_at,
                  deleted = excluded.deleted",
-            named_params! {
-                ":id": entry.id,
-                ":folder_id": entry.folder_id,
-                ":label": entry.label,
-                ":text": text,
-                ":updated_at": entry.updated_at.timestamp_millis(),
-                ":deleted": entry.deleted,
-            },
-        )?;
+                named_params! {
+                    ":id": entry.id,
+                    ":folder_id": entry.folder_id,
+                    ":label": entry.label,
+                    ":text": text,
+                    ":updated_at": entry.updated_at.timestamp_millis(),
+                    ":deleted": entry.deleted,
+                },
+            )
+            .map_err(|source| RepositoryError::SaveEntry {
+                id: entry.id,
+                source,
+            })?;
         Ok(())
     }
 }
 
 /// Sets the encryption key and verifies it, must run before any other statement.
-fn unlock(conn: &Connection, password: &MasterPassword) -> Result<(), StorageError> {
-    conn.pragma_update(None, "key", password.expose())?;
+fn unlock(conn: &Connection, path: &Path, password: &MasterPassword) -> Result<(), StorageError> {
+    conn.pragma_update(None, "key", password.expose())
+        .map_err(|source| StorageError::SetKey {
+            path: path.to_path_buf(),
+            source,
+        })?;
     // Setting a wrong key succeeds, only the first read fails.
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-        .map_err(|error| match error.sqlite_error_code() {
-            Some(ErrorCode::NotADatabase) => StorageError::WrongPassword(error),
-            _ => error.into(),
+        .map_err(|source| {
+            let path = path.to_path_buf();
+            match source.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StorageError::WrongPassword { path, source },
+                _ => StorageError::VerifyKey { path, source },
+            }
         })
 }
 
 /// Creates the schema in a new database and rejects unknown schema versions.
-fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+fn migrate(conn: &mut Connection, path: &Path) -> Result<(), StorageError> {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|source| StorageError::ReadSchemaVersion {
+            path: path.to_path_buf(),
+            source,
+        })?;
     match version {
-        0 => {
-            let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-            Ok(())
-        }
+        0 => create_schema(conn).map_err(|source| StorageError::CreateSchema {
+            path: path.to_path_buf(),
+            version: SCHEMA_VERSION,
+            source,
+        }),
         SCHEMA_VERSION => Ok(()),
         other => Err(StorageError::UnsupportedSchema {
+            path: path.to_path_buf(),
             found: other,
             expected: SCHEMA_VERSION,
         }),
     }
 }
 
+fn create_schema(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(SCHEMA)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()
+}
+
+fn select_folders(conn: &Connection) -> rusqlite::Result<Vec<Folder>> {
+    let mut statement =
+        conn.prepare("SELECT id, parent_id, name, position, updated_at, deleted FROM folders")?;
+    statement.query_map([], folder_from_row)?.collect()
+}
+
+fn select_entries(conn: &Connection, folder_id: Option<Uuid>) -> rusqlite::Result<Vec<Entry>> {
+    // `IS` matches NULL as well, `=` never does.
+    let mut statement = conn.prepare(
+        "SELECT id, folder_id, label, text, updated_at, deleted FROM entries
+         WHERE folder_id IS :folder_id AND deleted = 0
+         ORDER BY rowid",
+    )?;
+    statement
+        .query_map(named_params! { ":folder_id": folder_id }, entry_from_row)?
+        .collect()
+}
+
 /// Takes a plain connection, so that it also works inside a transaction.
-fn upsert_folder(conn: &Connection, folder: &Folder) -> Result<(), RepositoryError> {
+fn upsert_folder(conn: &Connection, folder: &Folder) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO folders (id, parent_id, name, position, updated_at, deleted)
          VALUES (:id, :parent_id, :name, :position, :updated_at, :deleted)
@@ -334,7 +391,11 @@ mod tests {
         let mut deleted = a.clone();
         deleted.deleted = true;
         let orphan = folder(Some(Uuid::new_v4()), "orphan");
-        assert!(repository.delete_folders(&[deleted, orphan]).is_err());
+        let orphan_id = orphan.id;
+        assert!(matches!(
+            repository.delete_folders(&[deleted, orphan]),
+            Err(RepositoryError::DeleteFolder { id, .. }) if id == orphan_id
+        ));
 
         assert_eq!(repository.load_folders().unwrap(), vec![a.clone()]);
         assert_eq!(repository.entries_in(Some(a.id)).unwrap(), vec![held]);
@@ -345,7 +406,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "user_version", 99).unwrap();
         assert!(matches!(
-            SqliteRepository::from_connection(conn),
+            SqliteRepository::from_connection(conn, Path::new(":memory:")),
             Err(StorageError::UnsupportedSchema { found: 99, .. })
         ));
     }
@@ -399,7 +460,7 @@ mod tests {
         drop(SqliteRepository::create(&path, &password("secret")).unwrap());
         assert!(matches!(
             SqliteRepository::open(&path, &password("wrong")),
-            Err(StorageError::WrongPassword(_))
+            Err(StorageError::WrongPassword { .. })
         ));
         assert!(SqliteRepository::open(&path, &password("secret")).is_ok());
     }
@@ -418,7 +479,7 @@ mod tests {
 
         assert!(matches!(
             SqliteRepository::open(&path, &old),
-            Err(StorageError::WrongPassword(_))
+            Err(StorageError::WrongPassword { .. })
         ));
         let repository = SqliteRepository::open(&path, &new).unwrap();
         assert_eq!(repository.load_folders().unwrap(), vec![a]);
@@ -429,7 +490,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
         let secret = password("secret");
-        assert!(SqliteRepository::open(&path, &secret).is_err());
+        assert!(matches!(
+            SqliteRepository::open(&path, &secret),
+            Err(StorageError::Open { .. })
+        ));
         assert!(!path.exists());
         drop(SqliteRepository::create(&path, &secret).unwrap());
         assert!(matches!(

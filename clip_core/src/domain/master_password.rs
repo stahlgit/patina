@@ -12,6 +12,11 @@ impl MasterPassword {
         if value.expose_secret().is_empty() {
             return Err(PasswordError::Empty);
         }
+        // NUL would cut the SQL short, and SQLite would then quote the password
+        // in its error message.
+        if value.expose_secret().contains('\0') {
+            return Err(PasswordError::ContainsNul);
+        }
         Ok(Self(value))
     }
 
@@ -30,6 +35,14 @@ mod tests {
         assert_eq!(
             MasterPassword::new("".into()).unwrap_err(),
             PasswordError::Empty
+        );
+    }
+
+    #[test]
+    fn password_with_nul_is_rejected() {
+        assert_eq!(
+            MasterPassword::new("a\0b".into()).unwrap_err(),
+            PasswordError::ContainsNul
         );
     }
 

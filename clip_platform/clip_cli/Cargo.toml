@@ -1,0 +1,20 @@
+[package]
+name = "clip_cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "patina"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+clip_core = { path = "../../clip_core" }
+clip_platform = { path = ".." }
+dirs = "7.0.0"
+rpassword = "8.0.0"
+thiserror = "2.0.24"
+uuid = "1.30.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

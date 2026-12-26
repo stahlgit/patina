@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -17,9 +17,9 @@ pub struct FolderTree {
 impl FolderTree {
     /// Builds the tree from stored folders, given in any order.
     ///
-    /// Tombstones are skipped. Fails with [`TreeError::NotFound`] when a parent
-    /// is missing or deleted, and with [`TreeError::Cycle`] when folders form
-    /// a cycle.
+    /// Tombstones are skipped. Fails with [`TreeError::BuildMissingParent`] when
+    /// a parent is missing or deleted, and with [`TreeError::BuildCycle`] when
+    /// folders form a cycle.
     pub fn from_folders(folders: Vec<Folder>) -> Result<Self, TreeError> {
         let mut tree = Self::default();
         for folder in folders.into_iter().filter(|folder| !folder.deleted) {
@@ -30,8 +30,13 @@ impl FolderTree {
         // Id breaks ties, so that equal positions still give a stable order.
         ordered.sort_by_key(|folder| (folder.position, folder.id));
         for folder in ordered {
-            if let Some(parent) = folder.parent_id {
-                tree.ensure_exists(parent)?;
+            if let Some(parent_id) = folder.parent_id
+                && !tree.folders.contains_key(&parent_id)
+            {
+                return Err(TreeError::BuildMissingParent {
+                    id: folder.id,
+                    parent_id,
+                });
             }
             tree.children
                 .entry(folder.parent_id)
@@ -40,14 +45,14 @@ impl FolderTree {
         }
 
         // Every parent exists, so only a cycle can make a folder unreachable.
-        let mut reachable = 0;
+        let mut reachable = HashSet::new();
         let mut pending: Vec<&Folder> = tree.children(None).collect();
         while let Some(folder) = pending.pop() {
-            reachable += 1;
+            reachable.insert(folder.id);
             pending.extend(tree.children(Some(folder.id)));
         }
-        if reachable != tree.folders.len() {
-            return Err(TreeError::Cycle);
+        if let Some(&id) = tree.folders.keys().find(|id| !reachable.contains(id)) {
+            return Err(TreeError::BuildCycle { id });
         }
         Ok(tree)
     }
@@ -70,8 +75,10 @@ impl FolderTree {
 
     /// Creates a folder under `parent` and returns its id.
     pub fn create(&mut self, parent: Option<Uuid>, name: &str) -> Result<Uuid, TreeError> {
-        if let Some(parent) = parent {
-            self.ensure_exists(parent)?;
+        if let Some(parent_id) = parent
+            && !self.folders.contains_key(&parent_id)
+        {
+            return Err(TreeError::CreateMissingParent { parent_id });
         }
 
         let id = Uuid::new_v4();
@@ -92,11 +99,14 @@ impl FolderTree {
     ///
     /// Moving a folder to its current parent changes nothing.
     pub fn move_to(&mut self, id: Uuid, new_parent: Option<Uuid>) -> Result<(), TreeError> {
-        let old_parent = self.folders.get(&id).ok_or(TreeError::NotFound)?.parent_id;
-        if let Some(new_parent) = new_parent {
-            self.ensure_exists(new_parent)?;
-            if self.is_self_or_descendant(new_parent, id) {
-                return Err(TreeError::Cycle);
+        let missing = TreeError::MoveMissingFolder { id };
+        let old_parent = self.folders.get(&id).ok_or(missing)?.parent_id;
+        if let Some(target_id) = new_parent {
+            if !self.folders.contains_key(&target_id) {
+                return Err(TreeError::MoveMissingTarget { id, target_id });
+            }
+            if self.is_self_or_descendant(target_id, id) {
+                return Err(TreeError::MoveCycle { id, target_id });
             }
         }
         if old_parent == new_parent {
@@ -106,7 +116,7 @@ impl FolderTree {
         let position = self.next_position(new_parent);
         self.detach(id, old_parent);
         self.children.entry(new_parent).or_default().push(id);
-        let folder = self.folders.get_mut(&id).ok_or(TreeError::NotFound)?;
+        let folder = self.folders.get_mut(&id).ok_or(missing)?;
         folder.parent_id = new_parent;
         folder.position = position;
         folder.updated_at = now();
@@ -115,7 +125,10 @@ impl FolderTree {
 
     /// Renames folder `id`.
     pub fn rename(&mut self, id: Uuid, name: &str) -> Result<(), TreeError> {
-        let folder = self.folders.get_mut(&id).ok_or(TreeError::NotFound)?;
+        let folder = self
+            .folders
+            .get_mut(&id)
+            .ok_or(TreeError::RenameMissingFolder { id })?;
         folder.name = name.to_owned();
         folder.updated_at = now();
         Ok(())
@@ -129,7 +142,11 @@ impl FolderTree {
     /// NOTE: Deletion is cascading and happens without confirmation. GUI must
     /// warn the user before calling this.
     pub fn delete(&mut self, id: Uuid) -> Result<Vec<Folder>, TreeError> {
-        let parent = self.folders.get(&id).ok_or(TreeError::NotFound)?.parent_id;
+        let parent = self
+            .folders
+            .get(&id)
+            .ok_or(TreeError::DeleteMissingFolder { id })?
+            .parent_id;
         self.detach(id, parent);
 
         let deleted_at = now();
@@ -144,14 +161,6 @@ impl FolderTree {
             }
         }
         Ok(tombstones)
-    }
-
-    fn ensure_exists(&self, id: Uuid) -> Result<(), TreeError> {
-        if self.folders.contains_key(&id) {
-            Ok(())
-        } else {
-            Err(TreeError::NotFound)
-        }
     }
 
     /// Returns whether `id` is `ancestor` itself or lies anywhere below it.
@@ -205,14 +214,26 @@ mod tests {
         let mut tree = FolderTree::default();
         let a = tree.create(None, "a").unwrap();
         let b = tree.create(Some(a), "b").unwrap();
-        assert!(matches!(tree.move_to(a, Some(b)), Err(TreeError::Cycle)));
+        assert_eq!(
+            tree.move_to(a, Some(b)),
+            Err(TreeError::MoveCycle {
+                id: a,
+                target_id: b
+            })
+        );
     }
 
     #[test]
     fn move_into_itself_is_rejected() {
         let mut tree = FolderTree::default();
         let a = tree.create(None, "a").unwrap();
-        assert_eq!(tree.move_to(a, Some(a)), Err(TreeError::Cycle));
+        assert_eq!(
+            tree.move_to(a, Some(a)),
+            Err(TreeError::MoveCycle {
+                id: a,
+                target_id: a
+            })
+        );
     }
 
     #[test]
@@ -283,11 +304,29 @@ mod tests {
         let mut tree = FolderTree::default();
         let a = tree.create(None, "a").unwrap();
         let missing = Uuid::new_v4();
-        assert_eq!(tree.create(Some(missing), "x"), Err(TreeError::NotFound));
-        assert_eq!(tree.move_to(missing, None), Err(TreeError::NotFound));
-        assert_eq!(tree.move_to(a, Some(missing)), Err(TreeError::NotFound));
-        assert_eq!(tree.rename(missing, "x"), Err(TreeError::NotFound));
-        assert_eq!(tree.delete(missing), Err(TreeError::NotFound));
+        assert_eq!(
+            tree.create(Some(missing), "x"),
+            Err(TreeError::CreateMissingParent { parent_id: missing })
+        );
+        assert_eq!(
+            tree.move_to(missing, None),
+            Err(TreeError::MoveMissingFolder { id: missing })
+        );
+        assert_eq!(
+            tree.move_to(a, Some(missing)),
+            Err(TreeError::MoveMissingTarget {
+                id: a,
+                target_id: missing
+            })
+        );
+        assert_eq!(
+            tree.rename(missing, "x"),
+            Err(TreeError::RenameMissingFolder { id: missing })
+        );
+        assert_eq!(
+            tree.delete(missing),
+            Err(TreeError::DeleteMissingFolder { id: missing })
+        );
     }
 
     #[test]
@@ -351,18 +390,24 @@ mod tests {
 
     #[test]
     fn from_folders_rejects_missing_or_deleted_parent() {
-        let orphan = stored(Some(Uuid::new_v4()), "orphan", 0);
+        let missing = Uuid::new_v4();
+        let orphan = stored(Some(missing), "orphan", 0);
+        let id = orphan.id;
         assert_eq!(
             FolderTree::from_folders(vec![orphan]).unwrap_err(),
-            TreeError::NotFound
+            TreeError::BuildMissingParent {
+                id,
+                parent_id: missing
+            }
         );
 
         let mut parent = stored(None, "parent", 0);
         parent.deleted = true;
         let child = stored(Some(parent.id), "child", 0);
+        let (id, parent_id) = (child.id, parent.id);
         assert_eq!(
             FolderTree::from_folders(vec![parent, child]).unwrap_err(),
-            TreeError::NotFound
+            TreeError::BuildMissingParent { id, parent_id }
         );
     }
 
@@ -372,9 +417,10 @@ mod tests {
         let mut a = stored(None, "a", 0);
         let b = stored(Some(a.id), "b", 0);
         a.parent_id = Some(b.id);
-        assert_eq!(
-            FolderTree::from_folders(vec![root, a, b]).unwrap_err(),
-            TreeError::Cycle
-        );
+        let cycle = [a.id, b.id];
+        assert!(matches!(
+            FolderTree::from_folders(vec![root, a, b]),
+            Err(TreeError::BuildCycle { id }) if cycle.contains(&id)
+        ));
     }
 }
